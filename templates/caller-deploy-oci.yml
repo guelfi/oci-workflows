@@ -1,0 +1,47 @@
+# Modelo de workflow chamador para deploy na OCI (.github/workflows/deploy-oci.yml).
+# Substitua <SHA_DA_TAG_V1> pelo SHA completo da tag v1 de guelfi/oci-workflows.
+name: Deploy OCI (GHCR + ARM64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirm_deploy:
+        description: 'Digite YES para confirmar o deploy na OCI'
+        required: true
+        default: ''
+      rollback_only:
+        description: 'Executar apenas rollback para o digest anterior na OCI'
+        type: boolean
+        required: false
+        default: false
+      dry_run:
+        description: 'Apenas testar build ARM64 + Trivy sem publicar nem acessar a OCI'
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  deploy:
+    uses: guelfi/oci-workflows/.github/workflows/deploy-compose.yml@<SHA_DA_TAG_V1>
+    with:
+      project_name: my-app
+      services_json: '[{"env_var":"IMAGE_WEB","image":"ghcr.io/owner/my-app-web","context":".","dockerfile":"Dockerfile","target":"","build_args":[]}]'
+      platform: linux/arm64
+      require_confirmation: true
+      confirmation_value: ${{ inputs.confirm_deploy }}
+      trivy_severity: 'HIGH,CRITICAL'
+      trivy_ignore_unfixed: false
+      environment_name: production
+      smoke_urls_json: '["https://app.example.com/"]'
+      dry_run: ${{ inputs.dry_run }}
+      rollback_only: ${{ inputs.rollback_only }}
+    secrets:
+      # Mapeie os secrets existentes do repositório chamador:
+      SSH_HOST: ${{ secrets.SSH_HOST }}
+      SSH_USER: ${{ secrets.SSH_USER }}
+      SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+      SSH_HOST_KEY: ${{ secrets.SSH_HOST_KEY }}

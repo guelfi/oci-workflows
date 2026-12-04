@@ -1,0 +1,419 @@
+name: OCI Reusable Compose Deploy (GHCR + ARM64 + Trivy)
+
+on:
+  workflow_call:
+    inputs:
+      project_name:
+        description: 'Nome lógico do projeto na OCI (ex.: my-app, web-api)'
+        type: string
+        required: true
+      services_json:
+        description: 'JSON array: [{"env_var":"IMAGE_APP","image":"ghcr.io/guelfi/app","context":".","dockerfile":"Dockerfile","target":"","build_args":[]}]'
+        type: string
+        required: true
+      platform:
+        description: 'Plataforma alvo OCI (padrão ARM64)'
+        type: string
+        required: false
+        default: 'linux/arm64'
+      require_confirmation:
+        description: 'Exigir confirmation_value == YES antes de prosseguir'
+        type: boolean
+        required: false
+        default: true
+      confirmation_value:
+        description: 'Valor de confirmação (digitar YES quando require_confirmation=true)'
+        type: string
+        required: false
+        default: ''
+      trivy_severity:
+        description: 'Severidades do Trivy que bloqueiam a publicação no GHCR'
+        type: string
+        required: false
+        default: 'HIGH,CRITICAL'
+      trivy_ignore_unfixed:
+        description: 'Ignorar vulnerabilidades sem correção disponível no Trivy (padrão: false)'
+        type: boolean
+        required: false
+        default: false
+      environment_name:
+        description: 'GitHub Environment usado no job de deploy'
+        type: string
+        required: false
+        default: 'production'
+      smoke_urls_json:
+        description: 'JSON array de URLs públicas para verificação HTTP após o deploy'
+        type: string
+        required: false
+        default: '[]'
+      dry_run:
+        description: 'Se true, executa apenas build ARM64 + Trivy sem publicar no GHCR nem acessar a OCI'
+        type: boolean
+        required: false
+        default: false
+      deploy_enabled:
+        description: 'Se false, executa build + Trivy + push no GHCR sem disparar o SSH na OCI'
+        type: boolean
+        required: false
+        default: true
+      rollback_only:
+        description: 'Se true, pula build/push e executa rollback para o digest anterior na OCI'
+        type: boolean
+        required: false
+        default: false
+    secrets:
+      SSH_HOST:
+        description: 'Endereço do host OCI'
+        required: false
+      SSH_USER:
+        description: 'Usuário SSH na OCI'
+        required: false
+      SSH_PRIVATE_KEY:
+        description: 'Chave privada ed25519 restrita do projeto'
+        required: false
+      SSH_HOST_KEY:
+        description: 'Entrada known_hosts pré-verificada do host OCI (evita TOFU)'
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: oci-deploy-${{ inputs.project_name }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Validar entradas e montar matriz
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      matrix: ${{ steps.validate.outputs.matrix }}
+      short_sha: ${{ steps.validate.outputs.short_sha }}
+    steps:
+      - name: Validar gate de confirmação e JSON de serviços
+        id: validate
+        env:
+          PROJECT_NAME: ${{ inputs.project_name }}
+          SERVICES_JSON: ${{ inputs.services_json }}
+          SMOKE_URLS_JSON: ${{ inputs.smoke_urls_json }}
+          PLATFORM: ${{ inputs.platform }}
+          REQUIRE_CONFIRMATION: ${{ inputs.require_confirmation }}
+          CONFIRMATION_VALUE: ${{ inputs.confirmation_value }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          ROLLBACK_ONLY: ${{ inputs.rollback_only }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$REQUIRE_CONFIRMATION" == "true" && "$CONFIRMATION_VALUE" != "YES" ]]; then
+            echo "::error::Confirmação explícita obrigatória: informe confirmation_value=YES."
+            exit 1
+          fi
+
+          if [[ ! "$PROJECT_NAME" =~ ^[a-z0-9][a-z0-9_-]{0,40}$ ]]; then
+            echo "::error::project_name inválido: use apenas [a-z0-9_-]."
+            exit 1
+          fi
+
+          if [[ "$PLATFORM" != "linux/arm64" && "$PLATFORM" != "linux/amd64" ]]; then
+            echo "::error::platform não suportada: $PLATFORM (permitido: linux/arm64 ou linux/amd64)."
+            exit 1
+          fi
+
+          python3 - << 'PY_EOF' >> "$GITHUB_OUTPUT"
+          import json, os, re, sys
+
+          services_raw = os.environ["SERVICES_JSON"]
+          smoke_raw = os.environ["SMOKE_URLS_JSON"]
+          rollback_only = os.environ["ROLLBACK_ONLY"] == "true"
+
+          smoke_urls = json.loads(smoke_raw)
+          if not isinstance(smoke_urls, list) or not all(
+              isinstance(u, str) and re.match(r"^https://[^\s]+$", u) for u in smoke_urls
+          ):
+              print("::error::smoke_urls_json deve ser uma lista JSON de URLs https:// válidas.", file=sys.stderr)
+              sys.exit(1)
+
+          if rollback_only:
+              print("matrix={\"include\":[]}")
+          else:
+              services = json.loads(services_raw)
+              if not isinstance(services, list) or len(services) == 0:
+                  print("::error::services_json deve ser um array JSON não vazio.", file=sys.stderr)
+                  sys.exit(1)
+
+              seen_vars = set()
+              normalized = []
+              for idx, item in enumerate(services):
+                  if not isinstance(item, dict):
+                      print(f"::error::Item {idx} de services_json deve ser um objeto.", file=sys.stderr)
+                      sys.exit(1)
+                  env_var = item.get("env_var", "")
+                  image = item.get("image", "").lower()
+                  context = item.get("context", ".")
+                  dockerfile = item.get("dockerfile", "Dockerfile")
+                  target = item.get("target", "")
+                  build_args = item.get("build_args", [])
+
+                  if not re.match(r"^IMAGE_[A-Z0-9_]{1,40}$", env_var):
+                      print(f"::error::env_var inválido: {env_var!r} (esperado ^IMAGE_[A-Z0-9_]+$).", file=sys.stderr)
+                      sys.exit(1)
+                  if env_var in seen_vars:
+                      print(f"::error::env_var duplicado: {env_var}", file=sys.stderr)
+                      sys.exit(1)
+                  seen_vars.add(env_var)
+
+                  if not re.match(r"^ghcr\.io/[a-z0-9._-]+/[a-z0-9._/-]+$", image):
+                      print(f"::error::image inválida (deve ser ghcr.io/<owner>/<repo>): {image!r}", file=sys.stderr)
+                      sys.exit(1)
+                  if ".." in context.split("/") or context.startswith("/"):
+                      print(f"::error::context inválido: {context!r}", file=sys.stderr)
+                      sys.exit(1)
+                  if ".." in dockerfile.split("/") or dockerfile.startswith("/"):
+                      print(f"::error::dockerfile inválido: {dockerfile!r}", file=sys.stderr)
+                      sys.exit(1)
+                  if not isinstance(build_args, list) or not all(isinstance(a, str) and "=" in a for a in build_args):
+                      print(f"::error::build_args deve ser lista de strings KEY=VALUE.", file=sys.stderr)
+                      sys.exit(1)
+
+                  normalized.append({
+                      "env_var": env_var,
+                      "image": image,
+                      "context": context,
+                      "dockerfile": dockerfile,
+                      "target": target,
+                      "build_args": "\n".join(build_args),
+                  })
+
+              print("matrix=" + json.dumps({"include": normalized}, separators=(",", ":")))
+
+          sha = os.environ["GITHUB_SHA"]
+          print(f"short_sha={sha[:12]}")
+          PY_EOF
+
+  build-and-scan:
+    name: Build ARM64 + Trivy (${{ matrix.env_var }})
+    needs: [prepare]
+    if: ${{ !inputs.rollback_only }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: true
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Checkout do repositório chamador
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Configurar QEMU para ARM64
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+        with:
+          platforms: arm64
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build local da imagem (sem publicar antes do Trivy)
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: ${{ inputs.platform }}
+          build-args: ${{ matrix.build_args }}
+          push: false
+          provenance: false
+          outputs: type=docker,dest=/tmp/image.tar
+          cache-from: type=gha,scope=${{ inputs.project_name }}-${{ matrix.env_var }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.project_name }}-${{ matrix.env_var }}
+
+      - name: Verificar vulnerabilidades com Trivy (HIGH/CRITICAL bloqueiam)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: 'image'
+          input: '/tmp/image.tar'
+          scanners: 'vuln,secret'
+          format: 'table'
+          severity: ${{ inputs.trivy_severity }}
+          ignore-unfixed: ${{ inputs.trivy_ignore_unfixed }}
+          exit-code: '1'
+
+      - name: Remover tarball temporário
+        if: always()
+        run: rm -f /tmp/image.tar
+
+      - name: Login no GHCR
+        if: ${{ !inputs.dry_run }}
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publicar imagem aprovada no GHCR e capturar digest
+        id: push
+        if: ${{ !inputs.dry_run }}
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ matrix.context }}
+          file: ${{ matrix.dockerfile }}
+          target: ${{ matrix.target }}
+          platforms: ${{ inputs.platform }}
+          build-args: ${{ matrix.build_args }}
+          push: true
+          provenance: false
+          tags: |
+            ${{ matrix.image }}:sha-${{ needs.prepare.outputs.short_sha }}
+            ${{ matrix.image }}:${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=${{ inputs.project_name }}-${{ matrix.env_var }}
+
+      - name: Salvar referência fixada por digest
+        if: ${{ !inputs.dry_run }}
+        env:
+          ENV_VAR: ${{ matrix.env_var }}
+          IMAGE_NAME: ${{ matrix.image }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Digest inválido retornado pelo GHCR: $IMAGE_DIGEST"
+            exit 1
+          fi
+          mkdir -p /tmp/release-refs
+          printf '%s=%s@%s\n' "$ENV_VAR" "$IMAGE_NAME" "$IMAGE_DIGEST" > "/tmp/release-refs/${ENV_VAR}.ref"
+          echo "Publicado: ${ENV_VAR}=${IMAGE_NAME}@${IMAGE_DIGEST}"
+
+      - name: Enviar referência de digest para o job de deploy
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-ref-${{ matrix.env_var }}
+          path: /tmp/release-refs/${{ matrix.env_var }}.ref
+          retention-days: 1
+
+  deploy:
+    name: Deploy restrito na OCI (${{ inputs.project_name }})
+    needs: [prepare, build-and-scan]
+    if: ${{ !inputs.dry_run && inputs.deploy_enabled && (inputs.rollback_only || needs.build-and-scan.result == 'success') && needs.prepare.result == 'success' }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment_name }}
+    permissions:
+      contents: read
+    steps:
+      - name: Validar credenciais SSH obrigatórias
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          SSH_HOST_KEY: ${{ secrets.SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          for v in SSH_HOST SSH_USER SSH_PRIVATE_KEY SSH_HOST_KEY; do
+            if [[ -z "${!v}" ]]; then
+              echo "::error::Secret obrigatório ausente para deploy na OCI: $v"
+              exit 1
+            fi
+          done
+
+      - name: Baixar digests publicados
+        if: ${{ !inputs.rollback_only }}
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: release-ref-*
+          path: /tmp/release-refs
+          merge-multiple: true
+
+      - name: Carregar chave SSH restrita no ssh-agent
+        uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
+        with:
+          ssh-private-key: ${{ secrets.SSH_PRIVATE_KEY }}
+
+      - name: Configurar known_hosts verificado (sem TOFU)
+        env:
+          SSH_HOST_KEY: ${{ secrets.SSH_HOST_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$SSH_HOST_KEY" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Executar deploy ou rollback via wrapper restrito na OCI
+        env:
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+          ROLLBACK_ONLY: ${{ inputs.rollback_only }}
+        run: |
+          set -euo pipefail
+          if [[ "$ROLLBACK_ONLY" == "true" ]]; then
+            echo "Acionando rollback explícito na OCI..."
+            ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+              "${SSH_USER}@${SSH_HOST}" "rollback"
+            exit 0
+          fi
+
+          args=()
+          shopt -s nullglob
+          for f in /tmp/release-refs/*.ref; do
+            line="$(tr -d '\r\n' < "$f")"
+            if [[ ! "$line" =~ ^IMAGE_[A-Z0-9_]+=ghcr\.io/[a-z0-9._-]+/[a-z0-9._/-]+@sha256:[a-f0-9]{64}$ ]]; then
+              echo "::error::Referência de imagem inválida: $line"
+              exit 1
+            fi
+            args+=("$line")
+          done
+
+          if [[ ${#args[@]} -eq 0 ]]; then
+            echo "::error::Nenhum digest de imagem encontrado para deploy."
+            exit 1
+          fi
+
+          echo "Iniciando deploy fixado por digest (${#args[@]} serviço(s))..."
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+            "${SSH_USER}@${SSH_HOST}" "deploy ${args[*]}"
+
+      - name: Smoke check externo (com rollback automático se falhar)
+        if: ${{ !inputs.rollback_only }}
+        env:
+          SMOKE_URLS_JSON: ${{ inputs.smoke_urls_json }}
+          SSH_HOST: ${{ secrets.SSH_HOST }}
+          SSH_USER: ${{ secrets.SSH_USER }}
+        run: |
+          set -euo pipefail
+          mapfile -t urls < <(python3 -c 'import json, os; print("\n".join(json.loads(os.environ["SMOKE_URLS_JSON"])))')
+          if [[ ${#urls[@]} -eq 0 || -z "${urls[0]}" ]]; then
+            echo "Nenhuma URL pública configurada para smoke check externo."
+            exit 0
+          fi
+
+          failed=0
+          for url in "${urls[@]}"; do
+            ok=0
+            for attempt in 1 2 3 4 5; do
+              code="$(curl -sS -o /dev/null -w '%{http_code}' --max-time 15 "$url" || echo '000')"
+              if [[ "$code" =~ ^(200|204|301|302|307|308)$ ]]; then
+                echo "OK   [$code] $url (tentativa $attempt)"
+                ok=1
+                break
+              fi
+              echo "WAIT [$code] $url (tentativa $attempt/5)"
+              sleep 5
+            done
+            if [[ "$ok" -ne 1 ]]; then
+              echo "::error::Smoke check externo falhou para $url"
+              failed=1
+              break
+            fi
+          done
+
+          if [[ "$failed" -ne 0 ]]; then
+            echo "::warning::Acionando rollback automático na OCI devido à falha no smoke check externo..."
+            ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+              "${SSH_USER}@${SSH_HOST}" "rollback"
+            exit 1
+          fi

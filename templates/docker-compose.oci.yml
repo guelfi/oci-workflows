@@ -1,0 +1,21 @@
+# Modelo de docker-compose.yml sem diretiva `build:` (imagem sempre fixada por digest).
+# O arquivo /var/lib/oci-deploy/<projeto>/release.env fornece IMAGE_WEB=ghcr.io/...@sha256:...
+
+services:
+  my-app-web:
+    image: ${IMAGE_WEB:?IMAGE_WEB com digest @sha256 obrigatorio}
+    container_name: my-app-web
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1/ || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      - app-net
+
+networks:
+  app-net:
+    external: true
+    name: app_proxy_net

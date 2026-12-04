@@ -1,0 +1,16 @@
+# Nunca versionar segredos, chaves ou dados
+*.key
+*.pem
+*.pub.bak
+id_rsa*
+id_ed25519*
+oci-*-2026*
+*.env
+.env*
+*.csv
+*token*
+**/secrets/
+**/segredos/
+*.sql
+*.dump
+*.bak

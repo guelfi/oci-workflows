@@ -1,0 +1,20 @@
+# =============================================================================
+# Modelo oficial de exceções temporárias de CVE (.trivyignore.yaml)
+#
+# Regras da política de CVEs:
+# 1. NUNCA ignorar CVE CRITICAL ou HIGH que já possua correção disponível (fixed).
+# 2. Toda exceção exige:
+#    - id: identificador CVE
+#    - expired_at: data obrigatória (máx. 14 dias CRITICAL, máx. 30 dias HIGH)
+#    - statement: justificativa técnica + controle mitigador + link da Issue
+# 3. O Trivy ignora automaticamente entradas vencidas (o build volta a falhar).
+# =============================================================================
+
+vulnerabilities:
+  # Exemplo ilustrativo (descomentar somente quando houver CVE unfixed avaliado):
+  # - id: CVE-2026-000000
+  #   expired_at: 2026-12-31
+  #   statement: >-
+  #     Sem correção upstream no Alpine 3.24 em 02/12/2026. Pacote afetado não é
+  #     exposto externamente (acesso restrito à rede interna Docker). Issue #123.
+  []

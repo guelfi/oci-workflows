@@ -1,0 +1,14 @@
+# Exemplo de configuração de projeto para o wrapper restrito:
+# Instalar como root:root (chmod 644) em /etc/oci-deploy/projects/my-app.conf
+
+COMPOSE_DIR=/var/www/my-app
+COMPOSE_PROJECT=my-app
+COMPOSE_FILES=docker-compose.yml
+ENV_FILES=
+SERVICES=my-app-web
+ALLOWED_IMAGE_VARS=IMAGE_WEB
+ALLOWED_IMAGE_REPOS=ghcr.io/owner/my-app-web
+REQUIRED_NETWORKS=app_proxy_net
+HEALTH_CONTAINERS=my-app-web
+HEALTH_TIMEOUT_SECONDS=60
+RETAIN_IMAGES=3

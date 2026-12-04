@@ -1,0 +1,49 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "timezone": "America/Sao_Paulo",
+  "schedule": ["after 05:00 and before 09:00 on tuesday"],
+  "labels": ["dependencies", "security"],
+  "prConcurrentLimit": 3,
+  "prHourlyLimit": 2,
+  "pinDigests": true,
+  "docker": {
+    "pinDigests": true
+  },
+  "dockerfile": {
+    "managerFilePatterns": [
+      "/(^|/)Dockerfile(\\.[^/]+)?$/"
+    ]
+  },
+  "docker-compose": {
+    "managerFilePatterns": [
+      "/(^|/)docker-compose(\\.[^/]+)?\\.ya?ml$/",
+      "/(^|/)compose(\\.[^/]+)?\\.ya?ml$/"
+    ]
+  },
+  "github-actions": {
+    "pinDigests": true
+  },
+  "packageRules": [
+    {
+      "description": "Agrupa atualizações de digests e patch/minor de imagens Docker base semanalmente",
+      "matchManagers": ["dockerfile", "docker-compose"],
+      "matchUpdateTypes": ["digest", "patch", "minor"],
+      "groupName": "docker base images (digests e minor/patch)",
+      "automerge": false
+    },
+    {
+      "description": "Separa major upgrades de imagens Docker (ex.: postgres 16 -> 18) para revisão manual isolada",
+      "matchManagers": ["dockerfile", "docker-compose"],
+      "matchUpdateTypes": ["major"],
+      "groupName": null,
+      "labels": ["dependencies", "breaking-change"],
+      "automerge": false
+    },
+    {
+      "description": "Agrupa atualizações de GitHub Actions fixadas por SHA",
+      "matchManagers": ["github-actions"],
+      "groupName": "github actions (pinned SHAs)",
+      "automerge": false
+    }
+  ]
+}

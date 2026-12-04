@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validar workflows, scripts e testes do wrapper
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Validar sintaxe Bash e executar testes unitários do wrapper
+        run: |
+          bash -n scripts/oci-deploy-wrapper.sh
+          bash -n tests/test_wrapper.sh
+          ./tests/test_wrapper.sh
+
+      - name: Validar YAML e fixação por SHA das GitHub Actions
+        run: |
+          python3 - << 'PY_EOF'
+          import glob, re, sys, yaml
+
+          sha_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$")
+          files = sorted(glob.glob(".github/workflows/*.yml"))
+          assert files, "Nenhum workflow encontrado"
+
+          for path in files:
+              with open(path, "r", encoding="utf-8") as fh:
+                  data = yaml.safe_load(fh)
+              assert isinstance(data, dict), f"YAML inválido: {path}"
+              for job_name, job in (data.get("jobs") or {}).items():
+                  for step in job.get("steps") or []:
+                      uses = step.get("uses")
+                      if uses and not uses.startswith("./"):
+                          if not sha_re.match(uses):
+                              print(f"ERRO: Action não fixada por SHA completo em {path} ({job_name}): {uses}", file=sys.stderr)
+                              sys.exit(1)
+              print(f"OK: {path}")
+          PY_EOF
