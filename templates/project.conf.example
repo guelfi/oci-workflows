@@ -12,3 +12,10 @@ REQUIRED_NETWORKS=app_proxy_net
 HEALTH_CONTAINERS=my-app-web
 HEALTH_TIMEOUT_SECONDS=60
 RETAIN_IMAGES=3
+
+# Opcional: fixa cada IMAGE_VAR a exatamente um repositório (mais estrito que ALLOWED_IMAGE_REPOS).
+# IMAGE_REPO_MAP=IMAGE_WEB=ghcr.io/owner/my-app-web
+
+# Opcional: comando executado como "docker compose <ctx> <MIGRATE_CMD>" entre o `up` e o health check
+# (ex.: rodar migrações de banco no deploy). Somente [a-zA-Z0-9_ /.,:=-].
+# MIGRATE_CMD=exec -T db sh /opt/app-migrate/run.sh

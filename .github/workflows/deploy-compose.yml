@@ -304,6 +304,7 @@ jobs:
     environment: ${{ inputs.environment_name }}
     permissions:
       contents: read
+      packages: read
     steps:
       - name: Validar credenciais SSH obrigatórias
         env:
@@ -328,6 +329,27 @@ jobs:
           path: /tmp/release-refs
           merge-multiple: true
 
+      - name: Verificar acesso do token do job ao GHCR (preflight)
+        if: ${{ !inputs.rollback_only }}
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u github-actions --password-stdin >/dev/null
+          ref=""
+          shopt -s nullglob
+          for f in /tmp/release-refs/*.ref; do ref="$(cut -d= -f2- "$f")"; break; done
+          if [[ -z "$ref" ]]; then
+            echo "::error::Nenhuma referência de imagem para checar acesso ao GHCR."
+            exit 1
+          fi
+          if docker manifest inspect "$ref" >/dev/null 2>&1; then
+            echo "GHCR leitura com o token do job: OK ($ref)"
+          else
+            echo "::error::O GITHUB_TOKEN do job não consegue ler $ref — conceda acesso do pacote ao repositório (Package settings > Manage Actions access)."
+            exit 1
+          fi
+
       - name: Carregar chave SSH restrita no ssh-agent
         uses: webfactory/ssh-agent@e83874834305fe9a4a2997156cb26c5de65a8555 # v0.10.0
         with:
@@ -348,6 +370,7 @@ jobs:
           SSH_HOST: ${{ secrets.SSH_HOST }}
           SSH_USER: ${{ secrets.SSH_USER }}
           ROLLBACK_ONLY: ${{ inputs.rollback_only }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           if [[ "$ROLLBACK_ONLY" == "true" ]]; then
@@ -374,7 +397,9 @@ jobs:
           fi
 
           echo "Iniciando deploy fixado por digest (${#args[@]} serviço(s))..."
-          ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
+          # O token do job (packages:read, curta duração) viaja na primeira linha do stdin:
+          # o wrapper faz login em DOCKER_CONFIG temporário só para o pull e apaga ao sair.
+          printf '%s\n' "$GHCR_TOKEN" | ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 \
             "${SSH_USER}@${SSH_HOST}" "deploy ${args[*]}"
 
       - name: Smoke check externo (com rollback automático se falhar)

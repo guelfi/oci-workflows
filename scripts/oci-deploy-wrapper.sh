@@ -7,6 +7,10 @@
 # - O projeto ($1) é fixado no authorized_keys; o cliente SSH não escolhe projeto nem diretório.
 # - Aceita apenas: "status", "rollback" ou "deploy IMAGE_VAR=ghcr.io/owner/repo@sha256:<64hex> [...]".
 # - Variáveis e repositórios de imagem devem constar nas whitelists de /etc/oci-deploy/projects/<projeto>.conf.
+# - Opcional no .conf: IMAGE_REPO_MAP (fixa cada IMAGE_VAR a um único repo) e MIGRATE_CMD
+#   (comando "docker compose <ctx> exec ..." executado após o up e antes do health check).
+# - No "deploy", a PRIMEIRA linha do stdin pode trazer um token GHCR efêmero: se presente,
+#   o pull usa um DOCKER_CONFIG temporário (nada persiste); se ausente, usa a credencial ambiente.
 # - Nunca executa build, volume prune, system prune nem restart do nginx-proxy.
 # - Faz pull antes de recriar containers, usa --no-build --no-deps e executa rollback automático em falha.
 
@@ -30,6 +34,18 @@ die() {
 docker_run() {
   # shellcheck disable=SC2086
   $DOCKER_BIN "$@"
+}
+
+contains_word() {
+  local needle="$1"
+  local haystack="$2"
+  local item
+  for item in $haystack; do
+    if [[ "$item" == "$needle" ]]; then
+      return 0
+    fi
+  done
+  return 1
 }
 
 # 1. Validar nome do projeto recebido do authorized_keys
@@ -66,6 +82,8 @@ REQUIRED_NETWORKS=""
 HEALTH_CONTAINERS=""
 HEALTH_TIMEOUT_SECONDS="60"
 RETAIN_IMAGES="3"
+MIGRATE_CMD=""
+IMAGE_REPO_MAP=""
 
 # Parser seguro chave=valor (sem executar shell arbitrário do arquivo .conf)
 while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
@@ -83,7 +101,8 @@ while IFS= read -r raw_line || [[ -n "$raw_line" ]]; do
   case "$key" in
     COMPOSE_DIR|COMPOSE_PROJECT|COMPOSE_FILES|ENV_FILES|SERVICES|\
     ALLOWED_IMAGE_VARS|ALLOWED_IMAGE_REPOS|REQUIRED_NETWORKS|\
-    HEALTH_CONTAINERS|HEALTH_TIMEOUT_SECONDS|RETAIN_IMAGES)
+    HEALTH_CONTAINERS|HEALTH_TIMEOUT_SECONDS|RETAIN_IMAGES|\
+    MIGRATE_CMD|IMAGE_REPO_MAP)
       printf -v "$key" '%s' "$val"
       ;;
     *)
@@ -100,6 +119,25 @@ done < "$CONF_FILE"
 [[ -n "$ALLOWED_IMAGE_REPOS" ]] || die "ALLOWED_IMAGE_REPOS obrigatório."
 [[ "$HEALTH_TIMEOUT_SECONDS" =~ ^[0-9]+$ ]] || die "HEALTH_TIMEOUT_SECONDS inválido."
 [[ "$RETAIN_IMAGES" =~ ^[0-9]+$ ]] || die "RETAIN_IMAGES inválido."
+
+# MIGRATE_CMD vira argumentos de "docker compose" após word-split — charset restrito, sem metacaracteres.
+if [[ -n "$MIGRATE_CMD" && ! "$MIGRATE_CMD" =~ ^[a-zA-Z0-9_\ /.,:=-]+$ ]]; then
+  die "MIGRATE_CMD contém caracteres não permitidos."
+fi
+
+# IMAGE_REPO_MAP fixa IMAGE_VAR a exatamente um repo ("IMAGE_WEB=ghcr.io/o/r IMAGE_API=ghcr.io/o/r2").
+declare -A PINNED_REPOS=()
+if [[ -n "$IMAGE_REPO_MAP" ]]; then
+  for pair in $IMAGE_REPO_MAP; do
+    if [[ ! "$pair" =~ ^(IMAGE_[A-Z0-9_]{1,40})=(ghcr\.io/[a-z0-9._-]+/[a-z0-9._/-]+)$ ]]; then
+      die "Entrada inválida em IMAGE_REPO_MAP: ${pair}"
+    fi
+    contains_check="${BASH_REMATCH[1]}"
+    contains_word "$contains_check" "$ALLOWED_IMAGE_VARS" \
+      || die "IMAGE_REPO_MAP referencia variável fora de ALLOWED_IMAGE_VARS: ${contains_check}"
+    PINNED_REPOS["$contains_check"]="${BASH_REMATCH[2]}"
+  done
+fi
 
 # 2. Validar SSH_ORIGINAL_COMMAND (sem metacaracteres de shell)
 ORIG_CMD="${SSH_ORIGINAL_COMMAND:-}"
@@ -139,18 +177,6 @@ if [[ -n "$ENV_FILES" ]]; then
 fi
 
 read -r -a SERVICE_LIST <<< "$SERVICES"
-
-contains_word() {
-  local needle="$1"
-  local haystack="$2"
-  local item
-  for item in $haystack; do
-    if [[ "$item" == "$needle" ]]; then
-      return 0
-    fi
-  done
-  return 1
-}
 
 check_required_networks() {
   local net
@@ -274,7 +300,12 @@ case "$ACTION" in
       img_digest="${BASH_REMATCH[3]}"
 
       contains_word "$var_name" "$ALLOWED_IMAGE_VARS" || die "Variável de imagem não autorizada para ${PROJECT}: ${var_name}"
-      contains_word "$img_repo" "$ALLOWED_IMAGE_REPOS" || die "Repositório de imagem não autorizado para ${PROJECT}: ${img_repo}"
+      if [[ -n "${PINNED_REPOS[$var_name]:-}" ]]; then
+        [[ "$img_repo" == "${PINNED_REPOS[$var_name]}" ]] \
+          || die "Repositório diverge do fixado em IMAGE_REPO_MAP para ${var_name}: ${img_repo}"
+      else
+        contains_word "$img_repo" "$ALLOWED_IMAGE_REPOS" || die "Repositório de imagem não autorizado para ${PROJECT}: ${img_repo}"
+      fi
 
       NEW_REFS["$var_name"]="${img_repo}@${img_digest}"
     done
@@ -286,12 +317,37 @@ case "$ACTION" in
 
     check_required_networks
 
+    # Credencial GHCR: se a primeira linha do stdin trouxer um token (workflow v2+),
+    # o pull usa um DOCKER_CONFIG temporário e nada persiste em ~/.docker.
+    # Se stdin estiver vazio (terminal interativo ou workflow antigo), mantém a credencial ambiente.
+    GHCR_TOKEN=""
+    if [[ ! -t 0 ]]; then
+      IFS= read -r -t 5 GHCR_TOKEN || GHCR_TOKEN=""
+    fi
+    DCFG=""
+    PULL_PREFIX=()
+    if [[ -n "$GHCR_TOKEN" ]]; then
+      printf '%s' "$GHCR_TOKEN" | grep -Eq '^[A-Za-z0-9_.=-]{20,2048}$' \
+        || die "Token do GHCR inválido recebido no stdin."
+      DCFG="$(mktemp -d)"
+      printf '%s' "$GHCR_TOKEN" | docker_run --config "$DCFG" login ghcr.io -u github-actions --password-stdin >/dev/null \
+        || { rm -rf "$DCFG"; die "Login efêmero no GHCR falhou."; }
+      GHCR_TOKEN=""
+      [[ -s "$DCFG/config.json" ]] || { rm -rf "$DCFG"; die "Config temporária do GHCR não foi gerada."; }
+      PULL_PREFIX=(--config "$DCFG")
+      log "Usando credencial GHCR efêmera recebida via stdin (nada persiste em disco)."
+    fi
+
     # 1. Pull de todas as imagens por digest ANTES de alterar qualquer container
     for req_var in $ALLOWED_IMAGE_VARS; do
       ref="${NEW_REFS[$req_var]}"
       log "Baixando imagem fixada por digest (${req_var}): ${ref}"
-      docker_run pull "$ref"
+      if ! docker_run "${PULL_PREFIX[@]}" pull "$ref"; then
+        [[ -n "$DCFG" ]] && rm -rf "$DCFG"
+        die "Falha ao baixar imagem: ${ref}"
+      fi
     done
+    [[ -n "$DCFG" ]] && rm -rf "$DCFG"
 
     # 2. Preservar release anterior para rollback
     if [[ -f "$RELEASE_FILE" ]]; then
@@ -310,7 +366,13 @@ case "$ACTION" in
 
     # 4. Aplicar sem build e sem recriar dependências (bancos/redis)
     log "Aplicando compose de ${PROJECT} (${SERVICES})..."
-    if ! apply_release_file "$RELEASE_FILE" || ! wait_containers_healthy; then
+    run_migrations() {
+      [[ -z "$MIGRATE_CMD" ]] && return 0
+      log "Executando migração do deploy (${MIGRATE_CMD})..."
+      # shellcheck disable=SC2086
+      (cd "$COMPOSE_DIR" && docker_run compose "${COMPOSE_ARGS[@]}" --env-file "$RELEASE_FILE" $MIGRATE_CMD)
+    }
+    if ! apply_release_file "$RELEASE_FILE" || ! run_migrations || ! wait_containers_healthy; then
       log "FALHA no deploy de ${PROJECT}."
       if [[ -f "$RELEASE_PREV_FILE" ]]; then
         log "Acionando rollback automático para o release anterior..."

@@ -40,7 +40,18 @@ DOCKER_FAIL_HEALTH="${TMP_DIR}/fail-health"
 cat > "${TMP_DIR}/bin/mock-docker" << EOF
 #!/usr/bin/env bash
 echo "\$*" >> "${DOCKER_LOG}"
+# Consome "--config <dir>" global antes do subcomando (caminho do token efêmero)
+DOCKER_CFG=""
+while [[ "\${1:-}" == "--config" ]]; do
+  DOCKER_CFG="\$2"; shift 2
+done
 case "\$1" in
+  login)
+    # Simula docker login --password-stdin: lê o token e grava config no DOCKER_CONFIG
+    read -r _tok || true
+    [[ -n "\$DOCKER_CFG" ]] && printf '{"auths":{"ghcr.io":{}}}\n' > "\$DOCKER_CFG/config.json"
+    exit 0
+    ;;
   network)
     exit 0
     ;;
@@ -137,7 +148,16 @@ touch "${DOCKER_FAIL_HEALTH}"
 cat > "${TMP_DIR}/bin/mock-docker" << EOF
 #!/usr/bin/env bash
 echo "\$*" >> "${DOCKER_LOG}"
+DOCKER_CFG=""
+while [[ "\${1:-}" == "--config" ]]; do
+  DOCKER_CFG="\$2"; shift 2
+done
 case "\$1" in
+  login)
+    read -r _tok || true
+    [[ -n "\$DOCKER_CFG" ]] && printf '{"auths":{"ghcr.io":{}}}\n' > "\$DOCKER_CFG/config.json"
+    exit 0
+    ;;
   compose)
     if [[ "\$*" == *"up -d"* ]]; then
       if [[ -f "${TMP_DIR}/first-up-done" ]]; then
@@ -171,4 +191,96 @@ pass "rollback automático restaura DIGEST1 quando container fica unhealthy"
 run_wrapper "status" >/dev/null
 pass "status somente leitura funciona"
 
-echo "TODOS OS 7 TESTES DO WRAPPER PASSARAM."
+# Teste 8: Token GHCR no stdin -> pull usa --config temporário
+printf 'tok_falso_de_teste_1234567890abcdef\n' | run_wrapper "deploy IMAGE_WEBSITE=ghcr.io/guelfi/demo-web@${DIGEST2}" >/dev/null
+grep -Fq -- "--config" "${DOCKER_LOG}" || fail "pull não usou --config com token no stdin"
+grep -Fq "ghcr.io -u github-actions --password-stdin" "${DOCKER_LOG}" || fail "login efêmero não executado"
+pass "token GHCR via stdin aciona login efêmero e pull com --config"
+
+# Teste 9: Sem token no stdin -> caminho ambiente (sem --config)
+: > "${DOCKER_LOG}"
+run_wrapper "deploy IMAGE_WEBSITE=ghcr.io/guelfi/demo-web@${DIGEST2}" </dev/null >/dev/null
+if grep -Fq -- "--config" "${DOCKER_LOG}"; then
+  fail "pull usou --config sem token no stdin"
+fi
+pass "ausência de token mantém credencial ambiente (retrocompatível)"
+
+# Teste 10: Token malformado no stdin -> rejeitado
+if printf 'token com espaco e !injecao\n' | run_wrapper "deploy IMAGE_WEBSITE=ghcr.io/guelfi/demo-web@${DIGEST2}" >/dev/null 2>&1; then
+  fail "aceitou token malformado"
+fi
+pass "rejeita token GHCR malformado no stdin"
+
+# Teste 11: IMAGE_REPO_MAP rejeita repo divergente do pin por serviço
+cat > "${TMP_DIR}/conf/demo.conf" << EOF
+COMPOSE_DIR=${TMP_DIR}/app
+COMPOSE_PROJECT=demo
+COMPOSE_FILES=docker-compose.yml
+ENV_FILES=
+SERVICES=demo-web
+ALLOWED_IMAGE_VARS=IMAGE_WEBSITE
+ALLOWED_IMAGE_REPOS=ghcr.io/guelfi/demo-web ghcr.io/guelfi/demo-api
+REQUIRED_NETWORKS=www_projetos-net
+HEALTH_CONTAINERS=demo-web
+HEALTH_TIMEOUT_SECONDS=5
+RETAIN_IMAGES=3
+IMAGE_REPO_MAP=IMAGE_WEBSITE=ghcr.io/guelfi/demo-web
+EOF
+if run_wrapper "deploy IMAGE_WEBSITE=ghcr.io/guelfi/demo-api@${DIGEST2}" </dev/null >/dev/null 2>&1; then
+  fail "IMAGE_REPO_MAP não bloqueou repo divergente"
+fi
+run_wrapper "deploy IMAGE_WEBSITE=ghcr.io/guelfi/demo-web@${DIGEST2}" </dev/null >/dev/null
+pass "IMAGE_REPO_MAP fixa cada variável a um único repositório"
+
+# Teste 12: MIGRATE_CMD executa entre o up e o health check
+cat > "${TMP_DIR}/conf/demo.conf" << EOF
+COMPOSE_DIR=${TMP_DIR}/app
+COMPOSE_PROJECT=demo
+COMPOSE_FILES=docker-compose.yml
+ENV_FILES=
+SERVICES=demo-web
+ALLOWED_IMAGE_VARS=IMAGE_WEBSITE
+ALLOWED_IMAGE_REPOS=ghcr.io/guelfi/demo-web
+REQUIRED_NETWORKS=www_projetos-net
+HEALTH_CONTAINERS=demo-web
+HEALTH_TIMEOUT_SECONDS=5
+RETAIN_IMAGES=3
+MIGRATE_CMD=exec -T db sh /opt/cf-migrate/run.sh
+EOF
+: > "${DOCKER_LOG}"
+run_wrapper "deploy IMAGE_WEBSITE=ghcr.io/guelfi/demo-web@${DIGEST2}" </dev/null >/dev/null
+grep -Fq "exec -T db sh /opt/cf-migrate/run.sh" "${DOCKER_LOG}" || fail "MIGRATE_CMD não foi executado"
+pass "MIGRATE_CMD do .conf executa durante o deploy"
+
+# Teste 13: Falha do MIGRATE_CMD aciona rollback automático
+touch "${DOCKER_FAIL_HEALTH}"
+cat > "${TMP_DIR}/bin/mock-docker" << EOF
+#!/usr/bin/env bash
+echo "\$*" >> "${DOCKER_LOG}"
+case "\$1" in
+  compose)
+    if [[ "\$*" == *"exec -T db"* ]]; then
+      rm -f "${DOCKER_FAIL_HEALTH}"
+      exit 1
+    fi
+    exit 0
+    ;;
+  inspect)
+    if [[ -f "${DOCKER_FAIL_HEALTH}" ]]; then
+      if [[ "\$*" == *".State.Status"* ]]; then echo "running"; else echo "unhealthy"; fi
+    else
+      if [[ "\$*" == *".State.Status"* ]]; then echo "running"; else echo "healthy"; fi
+    fi
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod +x "${TMP_DIR}/bin/mock-docker"
+if run_wrapper "deploy IMAGE_WEBSITE=ghcr.io/guelfi/demo-web@${DIGEST2}" </dev/null >/dev/null 2>&1; then
+  fail "falha do MIGRATE_CMD deveria abortar o deploy"
+fi
+grep -Fq "IMAGE_WEBSITE=ghcr.io/guelfi/demo-web@${DIGEST2}" "${TMP_DIR}/state/demo/release.prev.env" || fail "prev.env ausente após falha de migração"
+pass "falha do MIGRATE_CMD aborta deploy e preserva rollback"
+
+echo "TODOS OS 13 TESTES DO WRAPPER PASSARAM."
